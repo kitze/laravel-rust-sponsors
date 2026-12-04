@@ -25,6 +25,8 @@ pub use crate::service::{
     with_ref_param,
 };
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+
 pub struct SponsorsServiceProvider;
 
 impl ServiceProvider for SponsorsServiceProvider {
@@ -34,7 +36,7 @@ impl ServiceProvider for SponsorsServiceProvider {
 
     fn register(&self, app: &mut Registrar) {
         app.migrations()
-            .add(laravel::db::migrations!("database/migrations"));
+            .add(migrations());
 
         app.singleton(async |app| {
             let config = app.config().section::<SponsorsConfig>().clone();
