@@ -47,9 +47,14 @@ pub enum SponsorsError {
     #[status(422)]
     InvalidInput(String),
 
-    #[error("Paid amount ({paid_cents} cents) is less than expected amount ({expected_cents} cents).")]
+    #[error(
+        "Paid amount ({paid_cents} cents) is less than expected amount ({expected_cents} cents)."
+    )]
     #[status(422)]
-    Underpayment { expected_cents: i64, paid_cents: i64 },
+    Underpayment {
+        expected_cents: i64,
+        paid_cents: i64,
+    },
 
     #[error("Sponsor booking not found.")]
     #[status(404)]
@@ -312,10 +317,7 @@ impl RemoteSponsor {
         );
         house.logo_url = self.logo_url.clone();
         house.badge = self.badge.clone();
-        house.placement = self
-            .placement
-            .as_deref()
-            .and_then(SponsorPlacement::parse);
+        house.placement = self.placement.as_deref().and_then(SponsorPlacement::parse);
         house.weight = self.weight.clamp(MIN_WEIGHT, MAX_WEIGHT);
         house
     }
@@ -345,11 +347,8 @@ impl<'de> Deserialize<'de> for BoundedRemoteList {
             }
 
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::with_capacity(
-                    seq.size_hint()
-                        .unwrap_or(0)
-                        .min(MAX_REMOTE_FEED_ITEMS),
-                );
+                let mut items =
+                    Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_REMOTE_FEED_ITEMS));
                 let mut truncated = 0usize;
 
                 loop {
@@ -428,9 +427,7 @@ impl SponsorService {
             _ => None,
         };
         let badge = match input.badge.as_deref().map(str::trim) {
-            Some(raw) if !raw.is_empty() => {
-                Some(validate_text("badge", raw, 1, MAX_BADGE_CHARS)?)
-            }
+            Some(raw) if !raw.is_empty() => Some(validate_text("badge", raw, 1, MAX_BADGE_CHARS)?),
             _ => None,
         };
         let owner_email = match input.owner_email.as_deref().map(str::trim) {
@@ -750,7 +747,10 @@ impl SponsorService {
     /// Enforces the exact same spotlight FIFO lock, lifetime lock, and grid capacity invariants as
     /// [`Self::activate_paid`], returning [`SponsorsError::SpotlightLifetimeTaken`] or
     /// [`SponsorsError::GridCapacityFull`] instead of marking `refund_required`.
-    pub async fn activate_complimentary(&self, external_id: &str) -> Result<Sponsor, SponsorsError> {
+    pub async fn activate_complimentary(
+        &self,
+        external_id: &str,
+    ) -> Result<Sponsor, SponsorsError> {
         let external_id = validate_external_id(external_id)?;
         let Some(lock_key) = self.lookup_placement_for_lock(&external_id).await? else {
             return Err(SponsorsError::NotFound);
@@ -1304,7 +1304,10 @@ impl SponsorService {
                     None => {
                         if warn_count < MAX_REMOTE_FEED_WARNINGS {
                             warn_count += 1;
-                            tracing::warn!(index = idx, "Skipping remote sponsor with unknown placement");
+                            tracing::warn!(
+                                index = idx,
+                                "Skipping remote sponsor with unknown placement"
+                            );
                         }
                         continue;
                     }
@@ -1461,11 +1464,10 @@ impl SponsorService {
         &self,
         external_id: &str,
     ) -> Result<Option<String>, SponsorsError> {
-        let placement: Option<String> = db::query!(
-            "SELECT placement FROM sponsors WHERE external_id = {external_id} LIMIT 1"
-        )
-        .scalar()
-        .await?;
+        let placement: Option<String> =
+            db::query!("SELECT placement FROM sponsors WHERE external_id = {external_id} LIMIT 1")
+                .scalar()
+                .await?;
         Ok(placement)
     }
 }
@@ -1677,28 +1679,26 @@ async fn activate_paid_locked(
 
     // 6. Check inventory capacity / FIFO queue under the placement lock.
     let starts_at = match placement {
-        SponsorPlacement::Spotlight => {
-            match compute_spotlight_start_in(tx, now_secs).await? {
-                Ok(start) => start,
-                Err(reason) => {
-                    let refund_status = SponsorStatus::RefundRequired.as_str();
-                    let pending_status = SponsorStatus::Pending.as_str();
-                    let booking_id = booking.id;
-                    db::query!(
-                        tx,
-                        "UPDATE sponsors
+        SponsorPlacement::Spotlight => match compute_spotlight_start_in(tx, now_secs).await? {
+            Ok(start) => start,
+            Err(reason) => {
+                let refund_status = SponsorStatus::RefundRequired.as_str();
+                let pending_status = SponsorStatus::Pending.as_str();
+                let booking_id = booking.id;
+                db::query!(
+                    tx,
+                    "UPDATE sponsors
                          SET status = {refund_status},
                              polar_order_id = {order_id},
                              paid_amount_cents = {paid_amount_cents},
                              updated_at = {now}
                          WHERE id = {booking_id} AND status = {pending_status}"
-                    )
-                    .update()
-                    .await?;
-                    return Ok(Ok(ActivationOutcome::RefundRequired(reason)));
-                }
+                )
+                .update()
+                .await?;
+                return Ok(Ok(ActivationOutcome::RefundRequired(reason)));
             }
-        }
+        },
         SponsorPlacement::Grid => {
             let active_grid = count_active_grid_in(tx, now_secs).await?;
             if active_grid >= max_grid_slots {
@@ -1727,9 +1727,8 @@ async fn activate_paid_locked(
     let ends_at = if duration == SponsorDuration::Lifetime {
         None
     } else {
-        duration_days.map(|days| {
-            starts_at.saturating_add(i64::from(days).saturating_mul(SECONDS_PER_DAY))
-        })
+        duration_days
+            .map(|days| starts_at.saturating_add(i64::from(days).saturating_mul(SECONDS_PER_DAY)))
     };
 
     let booking_id = booking.id;
@@ -1831,9 +1830,8 @@ async fn activate_complimentary_locked(
     let ends_at = if duration == SponsorDuration::Lifetime {
         None
     } else {
-        duration_days.map(|days| {
-            starts_at.saturating_add(i64::from(days).saturating_mul(SECONDS_PER_DAY))
-        })
+        duration_days
+            .map(|days| starts_at.saturating_add(i64::from(days).saturating_mul(SECONDS_PER_DAY)))
     };
 
     let booking_id = booking.id;
@@ -1999,7 +1997,11 @@ where
     items.sort_by_cached_key(|item| {
         let (id, weight) = key_fn(item);
         let (score, raw) = daily_weighted_score(utc_day, id, weight);
-        (DescendingScore(score), std::cmp::Reverse(raw), id.to_owned())
+        (
+            DescendingScore(score),
+            std::cmp::Reverse(raw),
+            id.to_owned(),
+        )
     });
 }
 

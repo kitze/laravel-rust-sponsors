@@ -26,7 +26,10 @@ fn configure(remote_feed_url: Option<&str>, max_grid_slots: usize) -> Applicatio
         ("DB_CONNECTION".to_owned(), "sqlite".to_owned()),
         ("DATABASE_URL".to_owned(), "sqlite::memory:".to_owned()),
         ("SPONSORS_REF_TAG".to_owned(), "example.dev".to_owned()),
-        ("SPONSORS_REMOTE_CACHE_TTL_SECS".to_owned(), "300".to_owned()),
+        (
+            "SPONSORS_REMOTE_CACHE_TTL_SECS".to_owned(),
+            "300".to_owned(),
+        ),
         ("SPONSORS_MAX_GRID_SLOTS".to_owned(), max_slots),
     ];
     if let Some(feed) = remote_feed_url {
@@ -98,10 +101,7 @@ fn validates_urls_logos_house_paths_and_ref_param() {
     assert!(validate_house_logo_url("/sponsors\\evil.png").is_err());
 
     // Trusted HouseSponsor link URLs allow https:// OR safe root-relative internal links like /advertise.
-    assert_eq!(
-        validate_house_url("/advertise").unwrap(),
-        "/advertise"
-    );
+    assert_eq!(validate_house_url("/advertise").unwrap(), "/advertise");
     assert_eq!(
         validate_house_url("/advertise#pricing").unwrap(),
         "/advertise#pricing"
@@ -141,7 +141,10 @@ fn daily_weighted_score_stays_strictly_negative_and_finite() {
     // Verify extreme IEEE-754 edge cases of the 52-bit mapping used by daily_weighted_score.
     for raw in [0u64, 1, (1u64 << 63), u64::MAX - 1, u64::MAX] {
         let u = (((raw >> 12) as f64) + 0.5) / ((1u64 << 52) as f64);
-        assert!(u > 0.0 && u < 1.0, "u={u} must be strictly in (0, 1) for raw={raw}");
+        assert!(
+            u > 0.0 && u < 1.0,
+            "u={u} must be strictly in (0, 1) for raw={raw}"
+        );
         let ln_u = u.ln();
         assert!(ln_u.is_finite() && ln_u < 0.0);
     }
@@ -332,7 +335,10 @@ async fn spotlight_fifo_queue_order_binding_replay_and_readonly_active_slots(
         .find_by_external_id(&b1.external_id)
         .await?
         .unwrap();
-    assert_eq!(first_after_job.parsed_status(), Some(SponsorStatus::Expired));
+    assert_eq!(
+        first_after_job.parsed_status(),
+        Some(SponsorStatus::Expired)
+    );
 
     // Replaying (b1, ord_spot_1, 24_900) after expiry returns the expired row without reopening it.
     let replay_expired = sponsors
@@ -524,7 +530,10 @@ async fn lifetime_spotlight_blocks_creation_and_marks_post_payment_race_refund_r
         .find_by_external_id(&late_paid.external_id)
         .await?
         .unwrap();
-    assert_eq!(late_row.parsed_status(), Some(SponsorStatus::RefundRequired));
+    assert_eq!(
+        late_row.parsed_status(),
+        Some(SponsorStatus::RefundRequired)
+    );
     assert_eq!(late_row.polar_order_id.as_deref(), Some("ord_late_1"));
     assert_eq!(late_row.paid_amount_cents, Some(24_900));
 
@@ -538,7 +547,9 @@ async fn lifetime_spotlight_blocks_creation_and_marks_post_payment_race_refund_r
 
     // Complimentary spotlight activation fails with SpotlightLifetimeTaken (stays pending).
     assert!(matches!(
-        sponsors.activate_complimentary(&late_comp.external_id).await,
+        sponsors
+            .activate_complimentary(&late_comp.external_id)
+            .await,
         Err(SponsorsError::SpotlightLifetimeTaken)
     ));
 
@@ -609,8 +620,12 @@ async fn grid_capacity_enforced_on_create_and_activation_with_refund_required(
         ))
         .await?;
 
-    sponsors.activate_paid(&g1.external_id, "ord_g1", 9_900).await?;
-    sponsors.activate_paid(&g2.external_id, "ord_g2", 9_900).await?;
+    sponsors
+        .activate_paid(&g1.external_id, "ord_g1", 9_900)
+        .await?;
+    sponsors
+        .activate_paid(&g2.external_id, "ord_g2", 9_900)
+        .await?;
 
     let avail_full = sponsors.grid_availability().await?;
     assert_eq!(avail_full.active_count, 2);
@@ -633,11 +648,19 @@ async fn grid_capacity_enforced_on_create_and_activation_with_refund_required(
 
     // Post-payment activation of g3 marks it refund_required and returns RefundRequired!
     assert!(matches!(
-        sponsors.activate_paid(&g3.external_id, "ord_g3", 9_900).await,
+        sponsors
+            .activate_paid(&g3.external_id, "ord_g3", 9_900)
+            .await,
         Err(SponsorsError::RefundRequired(_))
     ));
-    let g3_after = sponsors.find_by_external_id(&g3.external_id).await?.unwrap();
-    assert_eq!(g3_after.parsed_status(), Some(SponsorStatus::RefundRequired));
+    let g3_after = sponsors
+        .find_by_external_id(&g3.external_id)
+        .await?
+        .unwrap();
+    assert_eq!(
+        g3_after.parsed_status(),
+        Some(SponsorStatus::RefundRequired)
+    );
 
     // Canceling g1 frees a slot so a new grid booking can proceed.
     sponsors.cancel_booking(&g1.external_id).await?;
@@ -692,7 +715,9 @@ async fn explicit_lifecycle_transitions_and_stale_pending_pruning(
             "https://cancel.example.com",
         ))
         .await?;
-    sponsors.activate_complimentary(&b_active.external_id).await?;
+    sponsors
+        .activate_complimentary(&b_active.external_id)
+        .await?;
     assert!(matches!(
         sponsors.reject_pending(&b_active.external_id).await,
         Err(SponsorsError::Conflict(_))
@@ -700,7 +725,9 @@ async fn explicit_lifecycle_transitions_and_stale_pending_pruning(
     let canceled = sponsors.cancel_booking(&b_active.external_id).await?;
     assert_eq!(canceled.parsed_status(), Some(SponsorStatus::Canceled));
     assert!(matches!(
-        sponsors.activate_paid(&b_active.external_id, "ord_late", 9_900).await,
+        sponsors
+            .activate_paid(&b_active.external_id, "ord_late", 9_900)
+            .await,
         Err(SponsorsError::Conflict(_))
     ));
 
@@ -830,7 +857,9 @@ async fn deterministic_daily_grid_shuffle_fixed_set_and_house_canonicalization(
         req.external_id = Some(format!("paid_grid_{idx}"));
         req.weight = weight;
         let pending = sponsors.create_pending_booking(req).await?;
-        sponsors.activate_complimentary(&pending.external_id).await?;
+        sponsors
+            .activate_complimentary(&pending.external_id)
+            .await?;
     }
 
     // Same UTC day (different hours) produces the EXACT same ordering.
@@ -904,7 +933,12 @@ async fn deterministic_daily_grid_shuffle_fixed_set_and_house_canonicalization(
     bad_logo_house.logo_url = Some("/a/%2e%2e/logout".into());
 
     let slots = sponsors
-        .active_slots(&[internal_house, canonical_house, duplicate_house, bad_logo_house])
+        .active_slots(&[
+            internal_house,
+            canonical_house,
+            duplicate_house,
+            bad_logo_house,
+        ])
         .await?;
 
     let spot = slots.spotlight.expect("internal house spotlight");
@@ -913,7 +947,11 @@ async fn deterministic_daily_grid_shuffle_fixed_set_and_house_canonicalization(
     assert_eq!(spot.url, "/advertise"); // root-relative internal link preserved cleanly without ?ref=
     assert_eq!(spot.logo_url.as_deref(), Some("/sponsors/house.png"));
 
-    assert_eq!(slots.grid.len(), 1, "duplicate and bad-logo house entries must be filtered");
+    assert_eq!(
+        slots.grid.len(),
+        1,
+        "duplicate and bad-logo house entries must be filtered"
+    );
     assert_eq!(slots.grid[0].id, "house:canonical");
     assert_eq!(
         slots.grid[0].url,
@@ -962,7 +1000,12 @@ async fn rejects_unsafe_booking_inputs_and_invalid_external_ids(
     ));
 
     // Relative logo_url (/logout and /a/%2e%2e/b) MUST be rejected on paid bookings (H6).
-    for unsafe_logo in ["/logout", "/sponsors/first.png", "/a/%2e%2e/b", "//evil.com/x.png"] {
+    for unsafe_logo in [
+        "/logout",
+        "/sponsors/first.png",
+        "/a/%2e%2e/b",
+        "//evil.com/x.png",
+    ] {
         let mut req = CreateSponsorBooking::new(
             SponsorPlacement::Grid,
             SponsorDuration::Month,
@@ -1055,7 +1098,12 @@ async fn remote_feed_recovers_per_item_caches_untagged_and_handles_cache_errors(
         "sponsors:remote_feed:v2:{}",
         hex::encode(Sha256::digest(b"https://www.kitze.io/api/sponsors"))
     );
-    cache::put(&cache_key, &"not-a-vec-of-sponsors", Duration::from_secs(60)).await?;
+    cache::put(
+        &cache_key,
+        &"not-a-vec-of-sponsors",
+        Duration::from_secs(60),
+    )
+    .await?;
 
     let http = client::fake().with(
         "https://www.kitze.io/api/sponsors",
@@ -1099,16 +1147,26 @@ async fn remote_feed_recovers_per_item_caches_untagged_and_handles_cache_errors(
     );
 
     let first = sponsors.fetch_remote_feed().await?;
-    assert_eq!(first.len(), 2, "valid items survive alongside malformed entries");
+    assert_eq!(
+        first.len(),
+        2,
+        "valid items survive alongside malformed entries"
+    );
 
     assert_eq!(first[0].id, "kitze:sotto");
     // Feed items are cached & returned UNTAGGED; ref_tag is applied at render time in active_slots.
     assert_eq!(first[0].url, "https://sotto.to/?utm_source=kitze");
-    assert_eq!(first[0].logo_url.as_deref(), Some("https://www.kitze.io/sotto.png"));
+    assert_eq!(
+        first[0].logo_url.as_deref(),
+        Some("https://www.kitze.io/sotto.png")
+    );
     assert_eq!(first[0].weight, 5);
 
     assert_eq!(first[1].id, "kitze:relative-logo");
-    assert_eq!(first[1].logo_url, None, "relative /logout logo must be dropped");
+    assert_eq!(
+        first[1].logo_url, None,
+        "relative /logout logo must be dropped"
+    );
 
     // Second call serves from cache without hitting the HTTP client again.
     let second = sponsors.fetch_remote_feed().await?;
@@ -1124,7 +1182,11 @@ async fn remote_feed_recovers_per_item_caches_untagged_and_handles_cache_errors(
         .chain(slots.grid.iter())
         .map(|v| v.url.clone())
         .collect();
-    assert!(all_urls.iter().any(|u| u == "https://sotto.to/?utm_source=kitze&ref=example.dev"));
+    assert!(
+        all_urls
+            .iter()
+            .any(|u| u == "https://sotto.to/?utm_source=kitze&ref=example.dev")
+    );
 
     Ok(())
 }
@@ -1231,7 +1293,10 @@ async fn owner_listing_pagination_and_db_check_constraints(
     )
     .insert()
     .await;
-    assert!(bad_status_res.is_err(), "DB CHECK constraint must reject invalid status");
+    assert!(
+        bad_status_res.is_err(),
+        "DB CHECK constraint must reject invalid status"
+    );
 
     // Partial unique index MUST block two active lifetime spotlights even on direct SQL writes.
     db::query!(
@@ -1246,7 +1311,66 @@ async fn owner_listing_pagination_and_db_check_constraints(
     )
     .insert()
     .await;
-    assert!(second_life.is_err(), "partial unique index must block duplicate active lifetime spotlights");
+    assert!(
+        second_life.is_err(),
+        "partial unique index must block duplicate active lifetime spotlights"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create_with_remote_feed)]
+async fn hub_public_sponsor_feed_json_is_consumable_by_remote_feed_client(
+    app: Application,
+) -> laravel::Result<()> {
+    use laravel_rust_sponsors::{
+        DEFAULT_SPONSOR_CHECKOUT_URL, PublicSponsorFeed, PublicSponsorItem, validate_sponsor_site,
+    };
+
+    let site = validate_sponsor_site("WWW.Gifs.SO")?;
+    assert_eq!(site, "gifs.so");
+
+    let feed = PublicSponsorFeed::new(
+        DEFAULT_SPONSOR_CHECKOUT_URL,
+        vec![
+            PublicSponsorItem::new(
+                "postiz",
+                "Postiz",
+                "Agentic social scheduler for GIFs!",
+                "https://postiz.com/",
+                Some("https://postiz.com/logo.png".into()),
+            ),
+            PublicSponsorItem::new(
+                "matte",
+                "Matte",
+                "3D mockups and screen recordings",
+                "https://matte.app/",
+                None,
+            ),
+        ],
+        Some(site),
+    );
+    let body = serde_json::to_string(&feed).unwrap();
+
+    let _http = client::fake().with(
+        "https://www.kitze.io/api/sponsors",
+        client::response()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(body),
+    );
+
+    let sponsors = app.resolve::<SponsorService>().await;
+    let fetched = sponsors.fetch_remote_feed().await?;
+    assert_eq!(fetched.len(), 2);
+    assert_eq!(fetched[0].id, "postiz");
+    assert_eq!(fetched[0].tagline, "Agentic social scheduler for GIFs!");
+    assert_eq!(
+        fetched[0].logo_url.as_deref(),
+        Some("https://postiz.com/logo.png")
+    );
+    assert_eq!(fetched[1].id, "matte");
+    assert_eq!(fetched[1].logo_url, None);
 
     Ok(())
 }

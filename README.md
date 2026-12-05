@@ -302,6 +302,16 @@ async fn book_and_activate(sponsors: Inject<SponsorService>) -> laravel::Result<
 }
 ```
 
+## Master Sponsor Hub (`hub` module, v0.3.0)
+
+In addition to local slot inventory, v0.3.0 exports pure-Rust helpers under `laravel_rust_sponsors::hub` (also re-exported at the crate root) for master sponsor hubs such as `kitze.io`:
+
+- `PublicSponsorItem`, `PublicSponsorFeed`, `SponsorPlans`, `SponsorPlanInfo` — `camelCase` JSON contract for `GET /api/sponsors?site=...`.
+- `validate_sponsor_site`, `validate_sponsor_repo`, `sanitize_ref` — strict validation and attribution `?ref=` sanitization.
+- `render_sponsor_readme` — GitHub README HTML/Markdown sponsor table renderer with automatic 3-column colspan layout and HTML escaping.
+- `sponsor_order_pre_tax_amount`, `sponsor_order_pre_tax_amount_with_net`, `check_sponsor_entitlement` — Polar paid-order entitlement checks (exact product ID, pre-tax USD list price or configured Black Friday discount).
+- `PendingSponsorChanges` — validated JSON moderation payload (`name`, `description`, `url`, `imageUrl`) for self-serve sponsor ad edits.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
