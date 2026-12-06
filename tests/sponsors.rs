@@ -1374,3 +1374,178 @@ async fn hub_public_sponsor_feed_json_is_consumable_by_remote_feed_client(
 
     Ok(())
 }
+
+#[laravel::test(app = create)]
+async fn pruned_pending_booking_paid_late_records_refund_required(
+    app: Application,
+) -> laravel::Result<()> {
+    app.travel_to(Timestamp::from_second(BASE_TS).unwrap());
+    let sponsors = app.resolve::<SponsorService>().await;
+
+    let stale = sponsors
+        .create_pending_booking(CreateSponsorBooking::new(
+            SponsorPlacement::Grid,
+            SponsorDuration::Month,
+            "Late Checkout",
+            "Paid after stale pending prune",
+            "https://late.example.com",
+        ))
+        .await?;
+
+    // Prune stale pending booking -> status becomes 'expired' with starts_at = NULL.
+    app.travel_to(Timestamp::from_second(BASE_TS + 7200).unwrap());
+    assert_eq!(sponsors.prune_stale_pending(3600).await?, 1);
+
+    // Late paid webhook arrives -> MUST record refund_required + order metadata, not drop it!
+    let err = sponsors
+        .activate_paid(&stale.external_id, "ord_late_pruned", 14_900)
+        .await
+        .expect_err("paid pruned booking must return RefundRequired");
+    assert!(matches!(err, SponsorsError::RefundRequired(_)));
+
+    let row = sponsors
+        .find_by_external_id(&stale.external_id)
+        .await?
+        .unwrap();
+    assert_eq!(row.parsed_status(), Some(SponsorStatus::RefundRequired));
+    assert_eq!(row.polar_order_id.as_deref(), Some("ord_late_pruned"));
+    assert_eq!(row.paid_amount_cents, Some(14_900));
+
+    // Replaying the exact same webhook stays idempotently RefundRequired.
+    assert!(matches!(
+        sponsors
+            .activate_paid(&stale.external_id, "ord_late_pruned", 14_900)
+            .await,
+        Err(SponsorsError::RefundRequired(_))
+    ));
+
+    // Contrast: a booking that actually ran and then expired (starts_at IS NOT NULL)
+    // MUST still reject a different order with Conflict, NOT overwrite with refund_required.
+    let ran = sponsors
+        .create_pending_booking(CreateSponsorBooking::new(
+            SponsorPlacement::Grid,
+            SponsorDuration::Day,
+            "Completed Run",
+            "Ran and expired normally",
+            "https://completed.example.com",
+        ))
+        .await?;
+    sponsors
+        .activate_paid(&ran.external_id, "ord_completed", 5_000)
+        .await?;
+    app.travel_to(Timestamp::from_second(BASE_TS + 7200 + 2 * DAY_SECS).unwrap());
+    assert_eq!(sponsors.expire_ended().await?, 1);
+
+    assert!(matches!(
+        sponsors
+            .activate_paid(&ran.external_id, "ord_other_on_expired", 5_000)
+            .await,
+        Err(SponsorsError::Conflict(_))
+    ));
+
+    Ok(())
+}
+
+#[laravel::test(app = create_with_remote_feed)]
+async fn remote_feed_streaming_rejects_oversize_content_length_and_chunked_bodies(
+    app: Application,
+) -> laravel::Result<()> {
+    let sponsors = app.resolve::<SponsorService>().await;
+    let cache_key = format!(
+        "sponsors:remote_feed:v2:{}",
+        hex::encode(Sha256::digest(b"https://www.kitze.io/api/sponsors"))
+    );
+
+    // 1. Oversize Content-Length header rejected immediately even if payload is tiny.
+    {
+        let _ = cache::forget(&cache_key).await;
+        let _http = client::fake().with(
+            "https://www.kitze.io/api/sponsors",
+            client::response()
+                .status(200)
+                .header("content-length", "999999999")
+                .body("{}"),
+        );
+        let err = sponsors
+            .fetch_remote_feed()
+            .await
+            .expect_err("oversize Content-Length must be rejected");
+        assert!(matches!(err, SponsorsError::RemoteFeedError(_)));
+    }
+
+    // 2. Multi-chunk body exceeding 512 KiB without Content-Length rejected while streaming.
+    {
+        let _ = cache::forget(&cache_key).await;
+        // Fake streamed bodies split one line per chunk; emit >512 KiB across many chunks.
+        let chunk_line = format!("{}\n", "x".repeat(4096));
+        let multi_chunk_body = chunk_line.repeat(140); // ~573 KiB
+        let _http = client::fake().with(
+            "https://www.kitze.io/api/sponsors",
+            client::response().status(200).body(multi_chunk_body),
+        );
+        let err = sponsors
+            .fetch_remote_feed()
+            .await
+            .expect_err("oversize streamed body must be rejected");
+        assert!(matches!(err, SponsorsError::RemoteFeedError(_)));
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn concurrent_activate_paid_in_transactions_serialize_cleanly(
+    app: Application,
+) -> laravel::Result<()> {
+    app.travel_to(Timestamp::from_second(BASE_TS).unwrap());
+    let sponsors = app.resolve::<SponsorService>().await;
+
+    let b1 = sponsors
+        .create_pending_booking(CreateSponsorBooking::new(
+            SponsorPlacement::Spotlight,
+            SponsorDuration::Week,
+            "Tx Conc 1",
+            "First tx-joined spotlight",
+            "https://tx1.example.com",
+        ))
+        .await?;
+    let b2 = sponsors
+        .create_pending_booking(CreateSponsorBooking::new(
+            SponsorPlacement::Spotlight,
+            SponsorDuration::Week,
+            "Tx Conc 2",
+            "Second tx-joined spotlight",
+            "https://tx2.example.com",
+        ))
+        .await?;
+
+    let s1 = sponsors.clone();
+    let s2 = sponsors.clone();
+    let id1 = b1.external_id.clone();
+    let id2 = b2.external_id.clone();
+
+    let (r1, r2) = tokio::join!(
+        db::transaction(async move |tx| {
+            s1.activate_paid_in(tx, &id1, "ord_tx_conc_1", 9_900)
+                .await
+                .map_err(laravel::Error::from)
+        }),
+        db::transaction(async move |tx| {
+            s2.activate_paid_in(tx, &id2, "ord_tx_conc_2", 9_900)
+                .await
+                .map_err(laravel::Error::from)
+        }),
+    );
+
+    let a1 = r1?;
+    let a2 = r2?;
+    let mut windows = [
+        (a1.starts_at.unwrap(), a1.ends_at.unwrap()),
+        (a2.starts_at.unwrap(), a2.ends_at.unwrap()),
+    ];
+    windows.sort_by_key(|w| w.0);
+    assert_eq!(windows[0], (BASE_TS, BASE_TS + 7 * DAY_SECS));
+    assert_eq!(windows[1], (BASE_TS + 7 * DAY_SECS, BASE_TS + 14 * DAY_SECS));
+
+    Ok(())
+}

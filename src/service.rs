@@ -3,10 +3,12 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use laravel::cache;
-use laravel::db::{self, AnyTransaction, is_unique_violation};
+use laravel::db::{self, AnyTransaction, Driver, is_unique_violation};
 use laravel::errors::Status;
 use laravel::http::client;
 use laravel::model::create;
+use laravel::stream::StreamExt;
+use laravel::task;
 use laravel::time::{Timestamp, ToSpan};
 use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -698,6 +700,12 @@ impl SponsorService {
             ));
         }
 
+        if tx.driver() == Driver::Sqlite {
+            // Upgrade SQLite transactions to a write lock before the initial SELECT so concurrent
+            // callers honor busy_timeout instead of failing with SQLITE_BUSY on read->write upgrade.
+            acquire_inventory_lock(tx, SponsorPlacement::Spotlight.as_str()).await?;
+        }
+
         let Some(placement) = lookup_placement_in(tx, &external_id).await? else {
             if find_by_order_id_in(tx, &order_id).await?.is_some() {
                 return Err(SponsorsError::Conflict(
@@ -707,7 +715,9 @@ impl SponsorService {
             return Err(SponsorsError::NotFound);
         };
 
-        acquire_inventory_lock(tx, &placement).await?;
+        if tx.driver() != Driver::Sqlite {
+            acquire_inventory_lock(tx, &placement).await?;
+        }
         let now = laravel::now().timestamp();
         let outcome = activate_paid_locked(
             tx,
@@ -804,10 +814,15 @@ impl SponsorService {
         external_id: &str,
     ) -> Result<Sponsor, SponsorsError> {
         let external_id = validate_external_id(external_id)?;
+        if tx.driver() == Driver::Sqlite {
+            acquire_inventory_lock(tx, SponsorPlacement::Spotlight.as_str()).await?;
+        }
         let Some(placement) = lookup_placement_in(tx, &external_id).await? else {
             return Err(SponsorsError::NotFound);
         };
-        acquire_inventory_lock(tx, &placement).await?;
+        if tx.driver() != Driver::Sqlite {
+            acquire_inventory_lock(tx, &placement).await?;
+        }
         let now = laravel::now().timestamp();
         let outcome =
             activate_complimentary_locked(tx, &external_id, now, self.config.max_grid_slots)
@@ -1209,30 +1224,59 @@ impl SponsorService {
             }
         }
 
-        let response = client::get(feed_url.as_str())
-            .accept_json()
-            .timeout(10.seconds())
-            .configure_transport(|t| t.redirect(client::reqwest::redirect::Policy::none()))
-            .await
-            .map_err(|err| {
-                tracing::warn!(error = %err, "Failed to fetch remote sponsor feed");
-                SponsorsError::RemoteFeedError("upstream request failed".into())
-            })?;
+        let body = task::timeout(10.seconds(), async {
+            let response = client::get(feed_url.as_str())
+                .accept_json()
+                .timeout(10.seconds())
+                .configure_transport(|t| t.redirect(client::reqwest::redirect::Policy::none()))
+                .stream()
+                .await
+                .map_err(|err| {
+                    tracing::warn!(error = %err, "Failed to fetch remote sponsor feed");
+                    SponsorsError::RemoteFeedError("upstream request failed".into())
+                })?;
 
-        if !response.successful() {
-            return Err(SponsorsError::RemoteFeedError(format!(
-                "remote feed returned HTTP {}",
-                response.status().as_u16()
-            )));
-        }
+            if !response.successful() {
+                return Err(SponsorsError::RemoteFeedError(format!(
+                    "remote feed returned HTTP {}",
+                    response.status().as_u16()
+                )));
+            }
 
-        if response.bytes().len() > MAX_REMOTE_FEED_BYTES {
-            return Err(SponsorsError::RemoteFeedError(format!(
-                "remote feed body exceeds {MAX_REMOTE_FEED_BYTES} byte limit"
-            )));
-        }
+            if let Some(content_len) = response
+                .header("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                && content_len > MAX_REMOTE_FEED_BYTES as u64
+            {
+                return Err(SponsorsError::RemoteFeedError(format!(
+                    "remote feed body exceeds {MAX_REMOTE_FEED_BYTES} byte limit"
+                )));
+            }
 
-        let envelope: RemoteFeedEnvelope = response.json().map_err(|err| {
+            let mut chunks = response.chunks();
+            let mut body = Vec::new();
+            while let Some(chunk_res) = chunks.next().await {
+                let chunk = chunk_res.map_err(|err| {
+                    tracing::warn!(error = %err, "Failed while reading remote sponsor feed body");
+                    SponsorsError::RemoteFeedError("upstream request failed".into())
+                })?;
+                if chunk.len() > MAX_REMOTE_FEED_BYTES.saturating_sub(body.len()) {
+                    return Err(SponsorsError::RemoteFeedError(format!(
+                        "remote feed body exceeds {MAX_REMOTE_FEED_BYTES} byte limit"
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+
+            Ok(body)
+        })
+        .await
+        .map_err(|_| {
+            tracing::warn!("Timed out while fetching remote sponsor feed");
+            SponsorsError::RemoteFeedError("upstream request timed out".into())
+        })??;
+
+        let envelope: RemoteFeedEnvelope = serde_json::from_slice(&body).map_err(|err| {
             tracing::warn!(error = %err, "Failed to decode remote sponsor feed envelope");
             SponsorsError::RemoteFeedError("invalid JSON feed envelope".into())
         })?;
@@ -1644,6 +1688,23 @@ async fn activate_paid_locked(
         return Ok(Ok(ActivationOutcome::Replayed(booking)));
     }
 
+    if booking.status == SponsorStatus::Expired.as_str()
+        && booking.starts_at.is_none()
+        && booking.polar_order_id.is_none()
+    {
+        return record_refund_required_in(
+            tx,
+            &booking,
+            SponsorStatus::Expired.as_str(),
+            true,
+            order_id,
+            paid_amount_cents,
+            now,
+            "booking expired before payment completed".into(),
+        )
+        .await;
+    }
+
     if booking.status != SponsorStatus::Pending.as_str() {
         return Ok(Err(SponsorsError::Conflict(format!(
             "booking '{}' has status '{}' and cannot be activated",
@@ -1682,43 +1743,33 @@ async fn activate_paid_locked(
         SponsorPlacement::Spotlight => match compute_spotlight_start_in(tx, now_secs).await? {
             Ok(start) => start,
             Err(reason) => {
-                let refund_status = SponsorStatus::RefundRequired.as_str();
-                let pending_status = SponsorStatus::Pending.as_str();
-                let booking_id = booking.id;
-                db::query!(
+                return record_refund_required_in(
                     tx,
-                    "UPDATE sponsors
-                         SET status = {refund_status},
-                             polar_order_id = {order_id},
-                             paid_amount_cents = {paid_amount_cents},
-                             updated_at = {now}
-                         WHERE id = {booking_id} AND status = {pending_status}"
+                    &booking,
+                    SponsorStatus::Pending.as_str(),
+                    false,
+                    order_id,
+                    paid_amount_cents,
+                    now,
+                    reason,
                 )
-                .update()
-                .await?;
-                return Ok(Ok(ActivationOutcome::RefundRequired(reason)));
+                .await;
             }
         },
         SponsorPlacement::Grid => {
             let active_grid = count_active_grid_in(tx, now_secs).await?;
             if active_grid >= max_grid_slots {
-                let refund_status = SponsorStatus::RefundRequired.as_str();
-                let pending_status = SponsorStatus::Pending.as_str();
-                let booking_id = booking.id;
-                db::query!(
+                return record_refund_required_in(
                     tx,
-                    "UPDATE sponsors
-                     SET status = {refund_status},
-                         polar_order_id = {order_id},
-                         paid_amount_cents = {paid_amount_cents},
-                         updated_at = {now}
-                     WHERE id = {booking_id} AND status = {pending_status}"
-                )
-                .update()
-                .await?;
-                return Ok(Ok(ActivationOutcome::RefundRequired(
+                    &booking,
+                    SponsorStatus::Pending.as_str(),
+                    false,
+                    order_id,
+                    paid_amount_cents,
+                    now,
                     "all grid sponsor slots are currently full".into(),
-                )));
+                )
+                .await;
             }
             now_secs
         }
@@ -1767,6 +1818,66 @@ async fn activate_paid_locked(
         return Ok(Err(SponsorsError::NotFound));
     };
     Ok(Ok(ActivationOutcome::Activated(fresh)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_refund_required_in(
+    tx: &mut AnyTransaction<'_>,
+    booking: &Sponsor,
+    expected_status: &str,
+    require_unstarted: bool,
+    order_id: &str,
+    paid_amount_cents: i64,
+    now: Timestamp,
+    reason: String,
+) -> Result<Result<ActivationOutcome, SponsorsError>, laravel::Error> {
+    let refund_status = SponsorStatus::RefundRequired.as_str();
+    let booking_id = booking.id;
+    let updated = if require_unstarted {
+        db::query!(
+            tx,
+            "UPDATE sponsors
+             SET status = {refund_status},
+                 polar_order_id = {order_id},
+                 paid_amount_cents = {paid_amount_cents},
+                 updated_at = {now}
+             WHERE id = {booking_id}
+               AND status = {expected_status}
+               AND starts_at IS NULL
+               AND polar_order_id IS NULL"
+        )
+        .update()
+        .await?
+    } else {
+        db::query!(
+            tx,
+            "UPDATE sponsors
+             SET status = {refund_status},
+                 polar_order_id = {order_id},
+                 paid_amount_cents = {paid_amount_cents},
+                 updated_at = {now}
+             WHERE id = {booking_id} AND status = {expected_status}"
+        )
+        .update()
+        .await?
+    };
+
+    if updated > 0 {
+        return Ok(Ok(ActivationOutcome::RefundRequired(reason)));
+    }
+
+    if let Some(fresh) = find_by_id_in(tx, booking_id).await?
+        && fresh.status == refund_status
+        && fresh.polar_order_id.as_deref() == Some(order_id)
+        && fresh.paid_amount_cents == Some(paid_amount_cents)
+    {
+        return Ok(Ok(ActivationOutcome::RefundRequired(reason)));
+    }
+
+    Ok(Err(SponsorsError::Conflict(format!(
+        "booking '{}' changed state concurrently during activation",
+        booking.external_id
+    ))))
 }
 
 async fn activate_complimentary_locked(

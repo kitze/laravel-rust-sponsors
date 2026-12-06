@@ -393,8 +393,16 @@ pub fn render_sponsor_readme_with_checkout(
     let mut cells: Vec<String> = Vec::with_capacity(sponsors.len() + 1);
 
     for sponsor in sponsors {
-        let href = escape_html(&append_sponsor_ref(&sponsor.url, repo_ref));
-        let image = match sponsor.image_url.as_deref().filter(|s| !s.is_empty()) {
+        if validate_https_url(&sponsor.url).is_err() {
+            continue;
+        }
+        let href = escape_html(&append_sponsor_ref(sponsor.url.trim(), repo_ref));
+        let image = match sponsor
+            .image_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && validate_https_url(s).is_ok())
+        {
             Some(img) => format!(
                 "      <a href=\"{href}\"><img src=\"{}\" width=\"40\" alt=\"{} logo\"></a><br>\n",
                 escape_html(img),
@@ -409,7 +417,12 @@ pub fn render_sponsor_readme_with_checkout(
         ));
     }
 
-    let checkout = escape_html(&append_sponsor_ref(checkout_url, repo_ref));
+    let safe_checkout = if validate_https_url(checkout_url).is_ok() {
+        checkout_url.trim()
+    } else {
+        DEFAULT_SPONSOR_CHECKOUT_URL
+    };
+    let checkout = escape_html(&append_sponsor_ref(safe_checkout, repo_ref));
     cells.push(format!(
         "      <strong><a href=\"{checkout}\">Your product here</a></strong><br>\n      Reach developers in every kitze repo."
     ));
@@ -1004,6 +1017,33 @@ mod tests {
         let three = render_sponsor_readme(&[sponsor.clone(), sponsor.clone(), sponsor], None);
         assert_eq!(three.matches("<tr>").count(), 2);
         assert!(three.contains("<td width=\"100%\" colspan=\"3\" valign=\"top\">"));
+
+        // Unsafe URL schemes (javascript:, data:, http:, embedded credentials) are rejected/stripped.
+        let unsafe_link = PublicSponsorItem::new(
+            "evil",
+            "Evil Co",
+            "XSS attempt",
+            "javascript:alert(1)",
+            Some("https://safe.example.com/logo.png".into()),
+        );
+        let unsafe_img = PublicSponsorItem::new(
+            "badimg",
+            "Safe Co",
+            "Good link with unsafe image",
+            "https://safe.example.com/",
+            Some("data:image/svg+xml,<svg onload=alert(1)>".into()),
+        );
+        let rendered = render_sponsor_readme_with_checkout(
+            &[unsafe_link, unsafe_img],
+            Some("kitze/repo"),
+            "javascript:alert(2)",
+        );
+        assert!(!rendered.contains("javascript:"));
+        assert!(!rendered.contains("data:"));
+        assert!(!rendered.contains("Evil Co"));
+        assert!(rendered.contains("Safe Co"));
+        assert!(!rendered.contains("<img"));
+        assert!(rendered.contains("https://www.kitze.io/sponsors?ref=kitze%2Frepo"));
     }
 
     #[test]
