@@ -4,8 +4,10 @@
 //! validation and sanitization, GitHub README sponsor table rendering, Polar order entitlement
 //! verification, and self-serve ad edit moderation (`PendingSponsorChanges`).
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
-use url::Url;
+use url::{Host, Url};
 
 use crate::config::{MAX_URL_BYTES, validate_https_url};
 use crate::service::SponsorsError;
@@ -258,6 +260,11 @@ pub fn validate_sponsor_repo(raw: &str) -> Result<String, SponsorsError> {
             "repo owner contains invalid characters".into(),
         ));
     }
+    if repo == "." || repo == ".." || repo.starts_with('.') {
+        return Err(SponsorsError::InvalidInput(
+            "repo name must not be '.' or '..' or start with '.'".into(),
+        ));
+    }
     if !repo
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -271,13 +278,13 @@ pub fn validate_sponsor_repo(raw: &str) -> Result<String, SponsorsError> {
 
 /// Sanitizes an attribution `?ref=` token matching `sanitizeRef` in `sponsor-checkout.ts`.
 ///
-/// Trims whitespace, strips any character outside `[A-Za-z0-9._\-/:@]`, truncates to 64
+/// Trims whitespace, strips any character outside `[A-Za-z0-9._-]`, truncates to 64
 /// characters, and returns `None` if nothing remains.
 pub fn sanitize_ref(value: Option<&str>) -> Option<String> {
     let raw = value?.trim();
     let cleaned: String = raw
         .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@'))
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         .take(MAX_SANITIZED_REF_LEN)
         .collect();
     if cleaned.is_empty() {
@@ -288,19 +295,34 @@ pub fn sanitize_ref(value: Option<&str>) -> Option<String> {
 }
 
 /// Validates a public HTTPS sponsor URL matching `sponsorUrl` in `sponsors.ts`:
-/// `https://`, `<= 2048` bytes, no embedded credentials, no control characters, and a hostname
-/// containing at least one `.` (rejects bare hosts such as `https://localhost`).
+/// `https://`, `<= 2048` bytes, no embedded credentials, no control characters, and a public
+/// multi-label DNS hostname (rejecting IPv4/IPv6 literals, bare hosts, and `.internal` /
+/// `.local` / `.localhost` domains).
 pub fn validate_public_sponsor_url(raw: &str) -> Result<String, SponsorsError> {
     let parsed = validate_https_url(raw).map_err(SponsorsError::InvalidInput)?;
-    let Some(host) = parsed.host_str() else {
-        return Err(SponsorsError::InvalidInput(
-            "Use a public HTTPS website URL without credentials.".into(),
-        ));
-    };
-    if !host.contains('.') {
-        return Err(SponsorsError::InvalidInput(
-            "Use a public HTTPS website URL without credentials.".into(),
-        ));
+    match parsed.host() {
+        Some(Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if normalized.is_empty()
+                || !normalized.contains('.')
+                || normalized.starts_with('.')
+                || normalized.contains("..")
+                || normalized == "localhost"
+                || normalized.ends_with(".localhost")
+                || normalized.ends_with(".local")
+                || normalized.ends_with(".internal")
+                || normalized.parse::<IpAddr>().is_ok()
+            {
+                return Err(SponsorsError::InvalidInput(
+                    "Use a public HTTPS website URL without credentials.".into(),
+                ));
+            }
+        }
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) | None => {
+            return Err(SponsorsError::InvalidInput(
+                "Use a public HTTPS website URL without credentials.".into(),
+            ));
+        }
     }
     Ok(raw.trim().to_owned())
 }
@@ -934,6 +956,10 @@ mod tests {
         assert!(validate_sponsor_repo("owner/").is_err());
         assert!(validate_sponsor_repo("kitze.io/repo").is_err());
         assert!(validate_sponsor_repo(" kitze/repo ").is_err());
+        assert!(validate_sponsor_repo("kitze/.").is_err());
+        assert!(validate_sponsor_repo("kitze/..").is_err());
+        assert!(validate_sponsor_repo("kitze/.hidden").is_err());
+        assert!(validate_sponsor_repo("kitze/.github").is_err());
     }
 
     #[test]
@@ -944,16 +970,47 @@ mod tests {
         );
         assert_eq!(
             sanitize_ref(Some("kitze/react-hanger")).as_deref(),
-            Some("kitze/react-hanger")
+            Some("kitzereact-hanger")
         );
         assert_eq!(
             sanitize_ref(Some("user@host:80/a_b-c.d")).as_deref(),
-            Some("user@host:80/a_b-c.d")
+            Some("userhost80a_b-c.d")
         );
+        assert_eq!(sanitize_ref(Some("/:@")), None);
         assert_eq!(sanitize_ref(Some(&"x".repeat(500))).unwrap().len(), 64);
         assert_eq!(sanitize_ref(Some("   ")), None);
         assert_eq!(sanitize_ref(Some("<>!#$%^&*()")), None);
         assert_eq!(sanitize_ref(None), None);
+    }
+
+    #[test]
+    fn public_sponsor_url_rejects_ip_literals_and_private_tlds() {
+        assert_eq!(
+            validate_public_sponsor_url("https://acme.dev/offer").unwrap(),
+            "https://acme.dev/offer"
+        );
+        for blocked in [
+            "https://127.0.0.1/",
+            "https://10.0.0.1/admin",
+            "https://172.16.0.1/",
+            "https://192.168.1.10/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://8.8.8.8/",
+            "https://[::1]/",
+            "https://[fe80::1]/",
+            "https://[fc00::1]/",
+            "https://[2606:4700::1]/",
+            "https://metadata.google.internal/",
+            "https://printer.local/",
+            "https://app.LOCAL./",
+            "https://sub.localhost/",
+            "https://localhost/",
+        ] {
+            assert!(
+                validate_public_sponsor_url(blocked).is_err(),
+                "URL {blocked} must be rejected"
+            );
+        }
     }
 
     #[test]
