@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use laravel::cache;
-use laravel::db::{self, AnyTransaction, Driver, is_unique_violation};
+use laravel::db::{self, Transaction, Driver, is_unique_violation};
 use laravel::errors::Status;
 use laravel::http::client;
 use laravel::model::create;
@@ -687,7 +687,7 @@ impl SponsorService {
     /// `Err(SponsorsError::RefundRequired(_))`; roll back or commit accordingly.
     pub async fn activate_paid_in(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         external_id: &str,
         polar_order_id: &str,
         paid_amount_cents: i64,
@@ -810,7 +810,7 @@ impl SponsorService {
     /// Joins an existing caller-managed transaction to activate a complimentary booking.
     pub async fn activate_complimentary_in(
         &self,
-        tx: &mut AnyTransaction<'_>,
+        tx: &mut Transaction<'_>,
         external_id: &str,
     ) -> Result<Sponsor, SponsorsError> {
         let external_id = validate_external_id(external_id)?;
@@ -1517,7 +1517,7 @@ impl SponsorService {
 }
 
 async fn lookup_placement_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     external_id: &str,
 ) -> Result<Option<String>, laravel::Error> {
     db::query!(
@@ -1534,7 +1534,7 @@ async fn lookup_placement_in(
 /// `sponsors` table is empty. On SQLite, running this `UPDATE` as the very first statement in the
 /// transaction upgrades immediately to a write lock (respecting `busy_timeout`).
 async fn acquire_inventory_lock(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     lock_key: &str,
 ) -> Result<(), laravel::Error> {
     let updated = db::query!(
@@ -1570,7 +1570,7 @@ async fn acquire_inventory_lock(
 }
 
 async fn find_by_external_id_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     external_id: &str,
 ) -> Result<Option<Sponsor>, laravel::Error> {
     db::query!(
@@ -1588,7 +1588,7 @@ async fn find_by_external_id_in(
 }
 
 async fn find_by_id_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     id: i64,
 ) -> Result<Option<Sponsor>, laravel::Error> {
     db::query!(
@@ -1606,7 +1606,7 @@ async fn find_by_id_in(
 }
 
 async fn find_by_order_id_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     order_id: &str,
 ) -> Result<Option<Sponsor>, laravel::Error> {
     db::query!(
@@ -1632,7 +1632,7 @@ fn is_matching_paid_replay(booking: &Sponsor, order_id: &str, paid_amount_cents:
 }
 
 async fn activate_paid_locked(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     external_id: &str,
     order_id: &str,
     paid_amount_cents: i64,
@@ -1822,7 +1822,7 @@ async fn activate_paid_locked(
 
 #[allow(clippy::too_many_arguments)]
 async fn record_refund_required_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     booking: &Sponsor,
     expected_status: &str,
     require_unstarted: bool,
@@ -1881,7 +1881,7 @@ async fn record_refund_required_in(
 }
 
 async fn activate_complimentary_locked(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     external_id: &str,
     now: Timestamp,
     max_grid_slots: usize,
@@ -1982,7 +1982,7 @@ async fn activate_complimentary_locked(
 }
 
 async fn compute_spotlight_start_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     now_secs: i64,
 ) -> Result<Result<i64, String>, laravel::Error> {
     let active = SponsorStatus::Active.as_str();
@@ -2017,7 +2017,7 @@ async fn compute_spotlight_start_in(
 }
 
 async fn count_active_grid_in(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     now_secs: i64,
 ) -> Result<usize, laravel::Error> {
     let active = SponsorStatus::Active.as_str();
