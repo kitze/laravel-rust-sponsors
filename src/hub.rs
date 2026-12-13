@@ -848,10 +848,10 @@ pub fn prefill_from_checkout(
     email: Option<&str>,
 ) -> CheckoutPrefill {
     let raw_name = billing_name
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| customer_name.filter(|s| !s.is_empty()))
-        .unwrap_or("")
-        .trim();
+        .or_else(|| customer_name.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
     let name: String = raw_name.chars().take(MAX_SPONSOR_NAME_CHARS).collect();
 
     let domain = email

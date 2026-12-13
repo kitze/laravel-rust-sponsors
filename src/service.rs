@@ -10,7 +10,7 @@ use laravel::model::create;
 use laravel::stream::StreamExt;
 use laravel::task;
 use laravel::time::{Timestamp, ToSpan};
-use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -375,19 +375,97 @@ impl<'de> Deserialize<'de> for BoundedRemoteList {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum RemoteFeedEnvelope {
     List(BoundedRemoteList),
     SponsorsKey { sponsors: BoundedRemoteList },
     DataKey { data: BoundedRemoteList },
 }
 
-enum ActivationOutcome {
+impl<'de> Deserialize<'de> for RemoteFeedEnvelope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct EnvelopeVisitor;
+
+        impl<'de> Visitor<'de> for EnvelopeVisitor {
+            type Value = RemoteFeedEnvelope;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON array or object with a `sponsors` or `data` array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut items =
+                    Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_REMOTE_FEED_ITEMS));
+                let mut truncated = 0usize;
+
+                loop {
+                    if items.len() < MAX_REMOTE_FEED_ITEMS {
+                        match seq.next_element::<MaybeRemoteSponsor>()? {
+                            Some(MaybeRemoteSponsor::Valid(item)) => items.push(Some(item)),
+                            Some(MaybeRemoteSponsor::Malformed(_)) => items.push(None),
+                            None => break,
+                        }
+                    } else if seq.next_element::<IgnoredAny>()?.is_some() {
+                        truncated = truncated.saturating_add(1);
+                    } else {
+                        break;
+                    }
+                }
+
+                Ok(RemoteFeedEnvelope::List(BoundedRemoteList {
+                    items,
+                    truncated,
+                }))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut sponsors: Option<BoundedRemoteList> = None;
+                let mut data: Option<BoundedRemoteList> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "sponsors" if sponsors.is_none() => {
+                            sponsors = Some(map.next_value::<BoundedRemoteList>()?);
+                        }
+                        "data" if sponsors.is_none() && data.is_none() => {
+                            data = Some(map.next_value::<BoundedRemoteList>()?);
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                if let Some(sponsors) = sponsors {
+                    Ok(RemoteFeedEnvelope::SponsorsKey { sponsors })
+                } else if let Some(data) = data {
+                    Ok(RemoteFeedEnvelope::DataKey { data })
+                } else {
+                    Err(de::Error::missing_field("sponsors"))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(EnvelopeVisitor)
+    }
+}
+
+/// Outcome of a paid sponsor activation evaluated inside a database transaction.
+///
+/// Returned by [`SponsorService::activate_paid_in_tx`] so callers composing sponsor activation
+/// with their own transactional writes (such as webhook deduplication) can commit a persisted
+/// `refund_required` transition rather than rolling it back via `?`.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum PaidActivationOutcome {
+    /// Booking transitioned from `pending` to `active`.
     Activated(Sponsor),
+    /// Idempotent replay for the exact same `(external_id, polar_order_id, paid_amount_cents)`.
     Replayed(Sponsor),
+    /// Payment could not be fulfilled and was durably recorded as `refund_required` in `tx`.
     RefundRequired(String),
 }
+
+type ActivationOutcome = PaidActivationOutcome;
 
 /// Sponsorship slot service registered in the Laravel container by [`crate::SponsorsServiceProvider`].
 #[derive(Debug, Clone)]
@@ -605,7 +683,6 @@ impl SponsorService {
             return Err(SponsorsError::NotFound);
         };
 
-        let now = laravel::now().timestamp();
         let max_grid_slots = self.config.max_grid_slots;
         let ext_for_tx = external_id.clone();
         let order_for_tx = order_id.clone();
@@ -614,6 +691,7 @@ impl SponsorService {
         let tx_res: Result<Result<ActivationOutcome, SponsorsError>, laravel::Error> =
             db::transaction_with_attempts(ACTIVATION_TX_ATTEMPTS, async move |tx| {
                 acquire_inventory_lock(tx, &lock_for_tx).await?;
+                let now = laravel::now().timestamp();
                 activate_paid_locked(
                     tx,
                     &ext_for_tx,
@@ -679,19 +757,16 @@ impl SponsorService {
         }
     }
 
-    /// Joins an existing caller-managed transaction to atomically activate a paid booking (for
-    /// example committing webhook deduplication and sponsor activation together).
-    ///
-    /// Note: callers using this method inside a larger PostgreSQL transaction should be aware that
-    /// a `RefundRequired` outcome writes `status = 'refund_required'` to `tx` before returning
-    /// `Err(SponsorsError::RefundRequired(_))`; roll back or commit accordingly.
-    pub async fn activate_paid_in(
+    /// Joins an existing caller-managed transaction to atomically activate a paid booking,
+    /// returning a [`PaidActivationOutcome`] so callers can commit `RefundRequired` transitions
+    /// alongside their own writes (such as webhook deduplication) without rolling them back via `?`.
+    pub async fn activate_paid_in_tx(
         &self,
         tx: &mut Transaction<'_>,
         external_id: &str,
         polar_order_id: &str,
         paid_amount_cents: i64,
-    ) -> Result<Sponsor, SponsorsError> {
+    ) -> Result<PaidActivationOutcome, SponsorsError> {
         let external_id = validate_external_id(external_id)?;
         let order_id = validate_identifier("polar_order_id", polar_order_id, MAX_ID_BYTES)?;
         if paid_amount_cents < 0 {
@@ -729,26 +804,58 @@ impl SponsorService {
         )
         .await??;
 
-        match outcome {
-            ActivationOutcome::Activated(sponsor) => {
-                tracing::info!(
+        match &outcome {
+            PaidActivationOutcome::Activated(sponsor) => {
+                tracing::debug!(
                     sponsor_id = sponsor.id,
                     external_id = %sponsor.external_id,
                     placement = %sponsor.placement,
-                    "Activated paid sponsor booking in caller transaction"
+                    "Staged paid sponsor activation in caller transaction (uncommitted)"
                 );
-                Ok(sponsor)
             }
-            ActivationOutcome::Replayed(sponsor) => {
-                tracing::info!(
+            PaidActivationOutcome::Replayed(sponsor) => {
+                tracing::debug!(
                     sponsor_id = sponsor.id,
                     external_id = %sponsor.external_id,
                     status = %sponsor.status,
-                    "Replayed paid sponsor activation in caller transaction"
+                    "Observed replayed paid sponsor activation in caller transaction"
                 );
-                Ok(sponsor)
             }
-            ActivationOutcome::RefundRequired(reason) => Err(SponsorsError::RefundRequired(reason)),
+            PaidActivationOutcome::RefundRequired(reason) => {
+                tracing::warn!(
+                    external_id = %external_id,
+                    polar_order_id = %order_id,
+                    reason = %reason,
+                    "Staged refund_required transition in caller transaction (uncommitted)"
+                );
+            }
+        }
+
+        Ok(outcome)
+    }
+
+    /// Joins an existing caller-managed transaction to atomically activate a paid booking (for
+    /// example committing webhook deduplication and sponsor activation together).
+    ///
+    /// Note: prefer [`Self::activate_paid_in_tx`] when composing inside a larger transaction; this
+    /// method returns `Err(SponsorsError::RefundRequired(_))` after staging `refund_required` in
+    /// `tx`, so propagating with `?` will roll back the enclosing transaction.
+    pub async fn activate_paid_in(
+        &self,
+        tx: &mut Transaction<'_>,
+        external_id: &str,
+        polar_order_id: &str,
+        paid_amount_cents: i64,
+    ) -> Result<Sponsor, SponsorsError> {
+        match self
+            .activate_paid_in_tx(tx, external_id, polar_order_id, paid_amount_cents)
+            .await?
+        {
+            PaidActivationOutcome::Activated(sponsor)
+            | PaidActivationOutcome::Replayed(sponsor) => Ok(sponsor),
+            PaidActivationOutcome::RefundRequired(reason) => {
+                Err(SponsorsError::RefundRequired(reason))
+            }
         }
     }
 
@@ -766,7 +873,6 @@ impl SponsorService {
             return Err(SponsorsError::NotFound);
         };
 
-        let now = laravel::now().timestamp();
         let max_grid_slots = self.config.max_grid_slots;
         let ext_for_tx = external_id.clone();
         let lock_for_tx = lock_key.clone();
@@ -774,6 +880,7 @@ impl SponsorService {
         let tx_res: Result<Result<ActivationOutcome, SponsorsError>, laravel::Error> =
             db::transaction_with_attempts(ACTIVATION_TX_ATTEMPTS, async move |tx| {
                 acquire_inventory_lock(tx, &lock_for_tx).await?;
+                let now = laravel::now().timestamp();
                 activate_complimentary_locked(tx, &ext_for_tx, now, max_grid_slots).await
             })
             .await;
@@ -1005,41 +1112,27 @@ impl SponsorService {
         Ok(count)
     }
 
-    /// Inspects the current FIFO spotlight queue.
+    /// Inspects the current FIFO spotlight queue using a single aggregate query.
     pub async fn spotlight_availability(&self) -> Result<SpotlightAvailability, SponsorsError> {
         let now_secs = laravel::now().timestamp().as_second();
         let active = SponsorStatus::Active.as_str();
         let spotlight = SponsorPlacement::Spotlight.as_str();
         let lifetime = SponsorDuration::Lifetime.as_str();
 
-        let rows = db::query!(
-            "SELECT duration, ends_at FROM sponsors
+        let row = db::query!(
+            "SELECT
+                 COUNT(*) AS queued_count,
+                 COALESCE(MAX(CASE WHEN duration = {lifetime} THEN 1 ELSE 0 END), 0) AS lifetime_taken,
+                 MAX(CASE WHEN duration != {lifetime} THEN ends_at ELSE NULL END) AS max_end
+             FROM sponsors
              WHERE status = {active}
                AND placement = {spotlight}
                AND (duration = {lifetime} OR (ends_at IS NOT NULL AND ends_at > {now_secs}))"
         )
-        .select()
+        .select_one()
         .await?;
 
-        let queued_count = rows.len();
-        let mut lifetime_taken = false;
-        let mut max_end: Option<i64> = None;
-
-        for row in rows {
-            let duration: String = row.try_get("duration")?;
-            let ends_at: Option<i64> = row.try_get("ends_at")?;
-            if duration == lifetime {
-                lifetime_taken = true;
-            } else if let Some(end) = ends_at {
-                max_end = Some(max_end.map_or(end, |curr| curr.max(end)));
-            }
-        }
-
-        Ok(SpotlightAvailability {
-            lifetime_taken,
-            next_free_at: if lifetime_taken { None } else { max_end },
-            queued_count,
-        })
+        Ok(decode_spotlight_aggregate(row.as_ref())?)
     }
 
     /// Inspects current fixed-capacity grid slot availability.
@@ -1623,6 +1716,45 @@ async fn find_by_order_id_in(
     .await
 }
 
+async fn find_by_external_id_for_update_in(
+    tx: &mut Transaction<'_>,
+    external_id: &str,
+) -> Result<Option<Sponsor>, laravel::Error> {
+    if tx.driver() == Driver::Sqlite {
+        return find_by_external_id_in(tx, external_id).await;
+    }
+
+    db::query!(
+        tx,
+        "SELECT id, external_id, placement, duration, duration_days, status,
+                name, tagline, url, logo_url, badge, owner_email, owner_user_id,
+                polar_checkout_id, polar_order_id, expected_amount_cents, paid_amount_cents,
+                weight, starts_at, ends_at, created_at, updated_at
+         FROM sponsors
+         WHERE external_id = {external_id}
+         LIMIT 1
+         FOR UPDATE"
+    )
+    .select_one_as::<Sponsor>()
+    .await
+}
+
+fn unstarted_late_payment_reason(booking: &Sponsor) -> Option<String> {
+    if booking.starts_at.is_some() || booking.polar_order_id.is_some() {
+        return None;
+    }
+    match booking.parsed_status() {
+        Some(SponsorStatus::Expired) => Some("booking expired before payment completed".into()),
+        Some(SponsorStatus::Canceled) => {
+            Some("booking was canceled before payment completed".into())
+        }
+        Some(SponsorStatus::Rejected) => {
+            Some("booking was rejected before payment completed".into())
+        }
+        _ => None,
+    }
+}
+
 fn is_matching_paid_replay(booking: &Sponsor, order_id: &str, paid_amount_cents: i64) -> bool {
     matches!(
         booking.parsed_status(),
@@ -1668,8 +1800,9 @@ async fn activate_paid_locked(
         ))));
     }
 
-    // 2. Look up the requested booking by external_id.
-    let Some(booking) = find_by_external_id_in(tx, external_id).await? else {
+    // 2. Look up and row-lock the requested booking by external_id so concurrent pruning,
+    // cancellation, or rejection cannot race between the initial read and conditional update.
+    let Some(booking) = find_by_external_id_for_update_in(tx, external_id).await? else {
         return Ok(Err(SponsorsError::NotFound));
     };
 
@@ -1688,19 +1821,16 @@ async fn activate_paid_locked(
         return Ok(Ok(ActivationOutcome::Replayed(booking)));
     }
 
-    if booking.status == SponsorStatus::Expired.as_str()
-        && booking.starts_at.is_none()
-        && booking.polar_order_id.is_none()
-    {
+    if let Some(reason) = unstarted_late_payment_reason(&booking) {
         return record_refund_required_in(
             tx,
             &booking,
-            SponsorStatus::Expired.as_str(),
+            booking.status.as_str(),
             true,
             order_id,
             paid_amount_cents,
             now,
-            "booking expired before payment completed".into(),
+            reason,
         )
         .await;
     }
@@ -1802,11 +1932,24 @@ async fn activate_paid_locked(
 
     if updated == 0 {
         // Re-read the booking on concurrent race: return idempotent Ok if already active with
-        // the exact same order and paid amount.
-        if let Some(fresh) = find_by_id_in(tx, booking_id).await?
-            && is_matching_paid_replay(&fresh, order_id, paid_amount_cents)
-        {
-            return Ok(Ok(ActivationOutcome::Replayed(fresh)));
+        // the exact same order and paid amount, or reconcile if concurrently pruned/canceled/rejected.
+        if let Some(fresh) = find_by_id_in(tx, booking_id).await? {
+            if is_matching_paid_replay(&fresh, order_id, paid_amount_cents) {
+                return Ok(Ok(ActivationOutcome::Replayed(fresh)));
+            }
+            if let Some(reason) = unstarted_late_payment_reason(&fresh) {
+                return record_refund_required_in(
+                    tx,
+                    &fresh,
+                    fresh.status.as_str(),
+                    true,
+                    order_id,
+                    paid_amount_cents,
+                    now,
+                    reason,
+                )
+                .await;
+            }
         }
         return Ok(Err(SponsorsError::Conflict(format!(
             "booking '{}' changed state concurrently during activation",
@@ -1866,12 +2009,34 @@ async fn record_refund_required_in(
         return Ok(Ok(ActivationOutcome::RefundRequired(reason)));
     }
 
-    if let Some(fresh) = find_by_id_in(tx, booking_id).await?
-        && fresh.status == refund_status
-        && fresh.polar_order_id.as_deref() == Some(order_id)
-        && fresh.paid_amount_cents == Some(paid_amount_cents)
-    {
-        return Ok(Ok(ActivationOutcome::RefundRequired(reason)));
+    if let Some(fresh) = find_by_id_in(tx, booking_id).await? {
+        if fresh.status == refund_status
+            && fresh.polar_order_id.as_deref() == Some(order_id)
+            && fresh.paid_amount_cents == Some(paid_amount_cents)
+        {
+            return Ok(Ok(ActivationOutcome::RefundRequired(reason)));
+        }
+        if !require_unstarted
+            && let Some(late_reason) = unstarted_late_payment_reason(&fresh)
+        {
+            let reconciled = db::query!(
+                tx,
+                "UPDATE sponsors
+                 SET status = {refund_status},
+                     polar_order_id = {order_id},
+                     paid_amount_cents = {paid_amount_cents},
+                     updated_at = {now}
+                 WHERE id = {booking_id}
+                   AND status = {fresh.status}
+                   AND starts_at IS NULL
+                   AND polar_order_id IS NULL"
+            )
+            .update()
+            .await?;
+            if reconciled > 0 {
+                return Ok(Ok(ActivationOutcome::RefundRequired(late_reason)));
+            }
+        }
     }
 
     Ok(Err(SponsorsError::Conflict(format!(
@@ -1888,7 +2053,7 @@ async fn activate_complimentary_locked(
 ) -> Result<Result<ActivationOutcome, SponsorsError>, laravel::Error> {
     let now_secs = now.as_second();
 
-    let Some(booking) = find_by_external_id_in(tx, external_id).await? else {
+    let Some(booking) = find_by_external_id_for_update_in(tx, external_id).await? else {
         return Ok(Err(SponsorsError::NotFound));
     };
 
@@ -1981,6 +2146,28 @@ async fn activate_complimentary_locked(
     Ok(Ok(ActivationOutcome::Activated(fresh)))
 }
 
+fn decode_spotlight_aggregate(
+    row: Option<&laravel::db::Row>,
+) -> Result<SpotlightAvailability, laravel::Error> {
+    let Some(row) = row else {
+        return Ok(SpotlightAvailability {
+            lifetime_taken: false,
+            next_free_at: None,
+            queued_count: 0,
+        });
+    };
+    let queued_i64: i64 = row.try_get("queued_count")?;
+    let lifetime_flag: i64 = row.try_get("lifetime_taken")?;
+    let max_end: Option<i64> = row.try_get("max_end")?;
+    let lifetime_taken = lifetime_flag != 0;
+    let queued_count = usize::try_from(queued_i64.max(0)).unwrap_or(usize::MAX);
+    Ok(SpotlightAvailability {
+        lifetime_taken,
+        next_free_at: if lifetime_taken { None } else { max_end },
+        queued_count,
+    })
+}
+
 async fn compute_spotlight_start_in(
     tx: &mut Transaction<'_>,
     now_secs: i64,
@@ -1989,31 +2176,30 @@ async fn compute_spotlight_start_in(
     let spotlight = SponsorPlacement::Spotlight.as_str();
     let lifetime = SponsorDuration::Lifetime.as_str();
 
-    let runs = db::query!(
+    let row = db::query!(
         tx,
-        "SELECT duration, ends_at FROM sponsors
+        "SELECT
+             COUNT(*) AS queued_count,
+             COALESCE(MAX(CASE WHEN duration = {lifetime} THEN 1 ELSE 0 END), 0) AS lifetime_taken,
+             MAX(CASE WHEN duration != {lifetime} THEN ends_at ELSE NULL END) AS max_end
+         FROM sponsors
          WHERE status = {active}
            AND placement = {spotlight}
            AND (duration = {lifetime} OR (ends_at IS NOT NULL AND ends_at > {now_secs}))"
     )
-    .select()
+    .select_one()
     .await?;
 
-    let mut max_end: Option<i64> = None;
-    for run in runs {
-        let duration: String = run.try_get("duration")?;
-        if duration == lifetime {
-            return Ok(Err(
-                "spotlight slot is permanently claimed by a lifetime sponsor".into(),
-            ));
-        }
-        let ends_at: Option<i64> = run.try_get("ends_at")?;
-        if let Some(end) = ends_at {
-            max_end = Some(max_end.map_or(end, |curr| curr.max(end)));
-        }
+    let availability = decode_spotlight_aggregate(row.as_ref())?;
+    if availability.lifetime_taken {
+        return Ok(Err(
+            "spotlight slot is permanently claimed by a lifetime sponsor".into(),
+        ));
     }
 
-    Ok(Ok(max_end.map_or(now_secs, |end| end.max(now_secs))))
+    Ok(Ok(availability
+        .next_free_at
+        .map_or(now_secs, |end| end.max(now_secs))))
 }
 
 async fn count_active_grid_in(

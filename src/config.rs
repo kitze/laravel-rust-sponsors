@@ -107,6 +107,11 @@ pub fn validate_https_url(raw: &str) -> Result<Url, String> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("URL must not contain embedded credentials".into());
     }
+    if parsed.as_str().len() > MAX_URL_BYTES {
+        return Err(format!(
+            "Normalized URL must be at most {MAX_URL_BYTES} bytes"
+        ));
+    }
 
     Ok(parsed)
 }

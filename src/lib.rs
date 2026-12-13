@@ -33,9 +33,9 @@ pub use crate::hub::{
 };
 pub use crate::models::{Sponsor, SponsorDuration, SponsorPlacement, SponsorStatus};
 pub use crate::service::{
-    ActiveSponsors, CreateSponsorBooking, GridAvailability, HouseSponsor, RemoteSponsor,
-    SponsorService, SponsorView, SponsorsError, SpotlightAvailability, daily_weighted_score,
-    with_ref_param,
+    ActiveSponsors, CreateSponsorBooking, GridAvailability, HouseSponsor, PaidActivationOutcome,
+    RemoteSponsor, SponsorService, SponsorView, SponsorsError, SpotlightAvailability,
+    daily_weighted_score, with_ref_param,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");

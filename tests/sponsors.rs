@@ -1222,7 +1222,7 @@ async fn remote_feed_enforces_body_and_item_caps(app: Application) -> laravel::R
     );
     let _ = cache::forget(&cache_key).await;
 
-    let huge_body = "a".repeat(600 * 1024);
+    let huge_body = format!("[{}]", " ".repeat(600 * 1024));
     let _http = client::fake().with(
         "https://www.kitze.io/api/sponsors",
         client::response().body(huge_body),
@@ -1231,7 +1231,10 @@ async fn remote_feed_enforces_body_and_item_caps(app: Application) -> laravel::R
         .fetch_remote_feed()
         .await
         .expect_err("oversize body must be rejected");
-    assert!(matches!(err, SponsorsError::RemoteFeedError(_)));
+    assert!(
+        matches!(err, SponsorsError::RemoteFeedError(ref reason) if reason.contains("byte limit")),
+        "expected byte limit error, got: {err:?}"
+    );
 
     Ok(())
 }
@@ -1456,7 +1459,7 @@ async fn remote_feed_streaming_rejects_oversize_content_length_and_chunked_bodie
         hex::encode(Sha256::digest(b"https://www.kitze.io/api/sponsors"))
     );
 
-    // 1. Oversize Content-Length header rejected immediately even if payload is tiny.
+    // 1. Oversize Content-Length header rejected immediately even when body is a valid feed `[]`.
     {
         let _ = cache::forget(&cache_key).await;
         let _http = client::fake().with(
@@ -1464,21 +1467,24 @@ async fn remote_feed_streaming_rejects_oversize_content_length_and_chunked_bodie
             client::response()
                 .status(200)
                 .header("content-length", "999999999")
-                .body("{}"),
+                .body("[]"),
         );
         let err = sponsors
             .fetch_remote_feed()
             .await
             .expect_err("oversize Content-Length must be rejected");
-        assert!(matches!(err, SponsorsError::RemoteFeedError(_)));
+        assert!(
+            matches!(err, SponsorsError::RemoteFeedError(ref reason) if reason.contains("byte limit")),
+            "expected byte limit error, got: {err:?}"
+        );
     }
 
-    // 2. Multi-chunk body exceeding 512 KiB without Content-Length rejected while streaming.
+    // 2. Multi-chunk valid JSON array exceeding 512 KiB without Content-Length rejected while streaming.
     {
         let _ = cache::forget(&cache_key).await;
-        // Fake streamed bodies split one line per chunk; emit >512 KiB across many chunks.
-        let chunk_line = format!("{}\n", "x".repeat(4096));
-        let multi_chunk_body = chunk_line.repeat(140); // ~573 KiB
+        // Valid JSON array padded with newline-delimited whitespace chunks totaling > 512 KiB.
+        let chunk_line = format!("{}\n", " ".repeat(4096));
+        let multi_chunk_body = format!("[{}]", chunk_line.repeat(140));
         let _http = client::fake().with(
             "https://www.kitze.io/api/sponsors",
             client::response().status(200).body(multi_chunk_body),
@@ -1487,7 +1493,40 @@ async fn remote_feed_streaming_rejects_oversize_content_length_and_chunked_bodie
             .fetch_remote_feed()
             .await
             .expect_err("oversize streamed body must be rejected");
-        assert!(matches!(err, SponsorsError::RemoteFeedError(_)));
+        assert!(
+            matches!(err, SponsorsError::RemoteFeedError(ref reason) if reason.contains("byte limit")),
+            "expected byte limit error, got: {err:?}"
+        );
+    }
+
+    // 3. Exact 512 KiB boundary: 524,288 bytes succeeds, 524,289 bytes fails with byte limit error.
+    {
+        let _ = cache::forget(&cache_key).await;
+        let exact_body = format!("[{}]", " ".repeat(512 * 1024 - 2));
+        assert_eq!(exact_body.len(), 512 * 1024);
+        let _http = client::fake().with(
+            "https://www.kitze.io/api/sponsors",
+            client::response().status(200).body(exact_body),
+        );
+        let items = sponsors.fetch_remote_feed().await?;
+        assert!(items.is_empty());
+    }
+    {
+        let _ = cache::forget(&cache_key).await;
+        let over_by_one = format!("[{}]", " ".repeat(512 * 1024 - 1));
+        assert_eq!(over_by_one.len(), 512 * 1024 + 1);
+        let _http = client::fake().with(
+            "https://www.kitze.io/api/sponsors",
+            client::response().status(200).body(over_by_one),
+        );
+        let err = sponsors
+            .fetch_remote_feed()
+            .await
+            .expect_err("512 KiB + 1 byte must be rejected");
+        assert!(
+            matches!(err, SponsorsError::RemoteFeedError(ref reason) if reason.contains("byte limit")),
+            "expected byte limit error, got: {err:?}"
+        );
     }
 
     Ok(())
@@ -1546,6 +1585,405 @@ async fn concurrent_activate_paid_in_transactions_serialize_cleanly(
     windows.sort_by_key(|w| w.0);
     assert_eq!(windows[0], (BASE_TS, BASE_TS + 7 * DAY_SECS));
     assert_eq!(windows[1], (BASE_TS + 7 * DAY_SECS, BASE_TS + 14 * DAY_SECS));
+
+    Ok(())
+}
+
+#[test]
+fn url_normalization_length_check_and_checkout_prefill_whitespace_fallback() {
+    use laravel_rust_sponsors::{prefill_from_checkout, validate_https_url};
+
+    // 400 'é' chars: raw length 815 bytes (<= 2048), but percent-encoded canonical length > 2048!
+    let expanded_over = format!("https://a.test/{}", "é".repeat(400));
+    assert!(expanded_over.len() <= 2048);
+    assert!(
+        validate_https_url(&expanded_over).is_err(),
+        "URL expanding past 2048 bytes after percent-encoding must be rejected"
+    );
+
+    // 338 'é' chars: "https://a.test/" (15) + 338 * 6 (2028) = 2043 <= 2048 -> accepted & idempotent.
+    let expanded_ok = format!("https://a.test/{}", "é".repeat(338));
+    let parsed = validate_https_url(&expanded_ok).expect("canonical <= 2048 must succeed");
+    assert!(parsed.as_str().len() <= 2048);
+    assert!(
+        validate_https_url(parsed.as_str()).is_ok(),
+        "every accepted canonical URL must pass re-validation"
+    );
+
+    // Whitespace-only billing_name falls back cleanly to customer_name.
+    let prefill = prefill_from_checkout(Some("   "), Some("  Acme Corp  "), None);
+    assert_eq!(prefill.name, "Acme Corp");
+    assert_eq!(prefill.url, "");
+}
+
+#[laravel::test(app = create)]
+async fn late_payment_on_canceled_or_rejected_pending_booking_records_refund_required(
+    app: Application,
+) -> laravel::Result<()> {
+    app.travel_to(Timestamp::from_second(BASE_TS).unwrap());
+    let sponsors = app.resolve::<SponsorService>().await;
+
+    // 1. Canceled pending booking paid late -> refund_required with persisted order metadata.
+    let canceled = sponsors
+        .create_pending_booking(CreateSponsorBooking::new(
+            SponsorPlacement::Grid,
+            SponsorDuration::Month,
+            "Canceled Pending",
+            "Canceled while checkout was open",
+            "https://canceled-pending.example.com",
+        ))
+        .await?;
+    sponsors.cancel_booking(&canceled.external_id).await?;
+
+    let err = sponsors
+        .activate_paid(&canceled.external_id, "ord_late_canceled", 14_900)
+        .await
+        .expect_err("late payment on canceled pending booking must require refund");
+    assert!(matches!(err, SponsorsError::RefundRequired(_)));
+
+    let canceled_row = sponsors
+        .find_by_external_id(&canceled.external_id)
+        .await?
+        .unwrap();
+    assert_eq!(
+        canceled_row.parsed_status(),
+        Some(SponsorStatus::RefundRequired)
+    );
+    assert_eq!(
+        canceled_row.polar_order_id.as_deref(),
+        Some("ord_late_canceled")
+    );
+    assert_eq!(canceled_row.paid_amount_cents, Some(14_900));
+
+    // Duplicate delivery stays idempotently RefundRequired.
+    assert!(matches!(
+        sponsors
+            .activate_paid(&canceled.external_id, "ord_late_canceled", 14_900)
+            .await,
+        Err(SponsorsError::RefundRequired(_))
+    ));
+
+    // 2. Rejected pending booking paid late -> refund_required with persisted order metadata.
+    let rejected = sponsors
+        .create_pending_booking(CreateSponsorBooking::new(
+            SponsorPlacement::Grid,
+            SponsorDuration::Month,
+            "Rejected Pending",
+            "Rejected during moderation while checkout completed",
+            "https://rejected-pending.example.com",
+        ))
+        .await?;
+    sponsors.reject_pending(&rejected.external_id).await?;
+
+    let err = sponsors
+        .activate_paid(&rejected.external_id, "ord_late_rejected", 14_900)
+        .await
+        .expect_err("late payment on rejected pending booking must require refund");
+    assert!(matches!(err, SponsorsError::RefundRequired(_)));
+
+    let rejected_row = sponsors
+        .find_by_external_id(&rejected.external_id)
+        .await?
+        .unwrap();
+    assert_eq!(
+        rejected_row.parsed_status(),
+        Some(SponsorStatus::RefundRequired)
+    );
+    assert_eq!(
+        rejected_row.polar_order_id.as_deref(),
+        Some("ord_late_rejected")
+    );
+    assert_eq!(rejected_row.paid_amount_cents, Some(14_900));
+
+    // 3. Contrast: a booking that was previously activated (starts_at IS NOT NULL) and then
+    // canceled must still reject a different order with Conflict.
+    let started_then_canceled = sponsors
+        .create_pending_booking(CreateSponsorBooking::new(
+            SponsorPlacement::Grid,
+            SponsorDuration::Month,
+            "Started Then Canceled",
+            "Ran before cancellation",
+            "https://started-canceled.example.com",
+        ))
+        .await?;
+    sponsors
+        .activate_paid(&started_then_canceled.external_id, "ord_initial_run", 14_900)
+        .await?;
+    sponsors
+        .cancel_booking(&started_then_canceled.external_id)
+        .await?;
+
+    assert!(matches!(
+        sponsors
+            .activate_paid(&started_then_canceled.external_id, "ord_different", 14_900)
+            .await,
+        Err(SponsorsError::Conflict(_))
+    ));
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn activate_paid_in_tx_commits_refund_required_alongside_caller_writes(
+    app: Application,
+) -> laravel::Result<()> {
+    use laravel_rust_sponsors::PaidActivationOutcome;
+
+    app.travel_to(Timestamp::from_second(BASE_TS).unwrap());
+    let sponsors = app.resolve::<SponsorService>().await;
+
+    db::query!("CREATE TABLE webhook_events (event_id TEXT PRIMARY KEY)")
+        .statement()
+        .await?;
+
+    // Fill all grid slots (`SPONSORS_MAX_GRID_SLOTS` = 4 in `create()`).
+    for i in 1..=sponsors.config().max_grid_slots {
+        let b = sponsors
+            .create_pending_booking(CreateSponsorBooking::new(
+                SponsorPlacement::Grid,
+                SponsorDuration::Month,
+                format!("Full Grid {i}"),
+                "Occupies grid slot",
+                format!("https://grid-full-{i}.example.com"),
+            ))
+            .await?;
+        sponsors
+            .activate_paid(&b.external_id, &format!("ord_full_{i}"), 9_900)
+            .await?;
+    }
+    assert!(sponsors.grid_availability().await?.is_full);
+
+    // Create a pending booking before slots were full (simulate race via direct pending row).
+    let now = Timestamp::from_second(BASE_TS).unwrap();
+    db::query!(
+        "INSERT INTO sponsors (external_id, placement, duration, duration_days, status, name, tagline, url, weight, created_at, updated_at)
+         VALUES ('sp_overflow_tx', 'grid', 'month', 30, 'pending', 'Overflow', 'Overflow tx', 'https://overflow.example.com', 1, {now}, {now})"
+    )
+    .insert()
+    .await?;
+
+    let svc = sponsors.clone();
+    let outcome = db::transaction(async move |tx| {
+        db::query!(
+            tx,
+            "INSERT INTO webhook_events (event_id) VALUES ('evt_refund_1')"
+        )
+        .insert()
+        .await?;
+        svc.activate_paid_in_tx(tx, "sp_overflow_tx", "ord_overflow_tx", 9_900)
+            .await
+            .map_err(laravel::Error::from)
+    })
+    .await?;
+
+    assert!(matches!(outcome, PaidActivationOutcome::RefundRequired(_)));
+
+    // Both the caller's webhook event AND the refund_required record survived commit!
+    let evt_count: i64 =
+        db::query!("SELECT COUNT(*) FROM webhook_events WHERE event_id = 'evt_refund_1'")
+            .scalar()
+            .await?
+            .unwrap_or(0);
+    assert_eq!(evt_count, 1);
+
+    let row = sponsors
+        .find_by_external_id("sp_overflow_tx")
+        .await?
+        .unwrap();
+    assert_eq!(row.parsed_status(), Some(SponsorStatus::RefundRequired));
+    assert_eq!(row.polar_order_id.as_deref(), Some("ord_overflow_tx"));
+    assert_eq!(row.paid_amount_cents, Some(9_900));
+
+    Ok(())
+}
+
+#[laravel::test(app = create_with_remote_feed)]
+async fn remote_feed_streaming_envelope_supports_all_shapes_and_bounds_large_arrays(
+    app: Application,
+) -> laravel::Result<()> {
+    let sponsors = app.resolve::<SponsorService>().await;
+    let cache_key = format!(
+        "sponsors:remote_feed:v2:{}",
+        hex::encode(Sha256::digest(b"https://www.kitze.io/api/sponsors"))
+    );
+
+    // 1. Bare JSON array shape.
+    {
+        let _ = cache::forget(&cache_key).await;
+        let _http = client::fake().with(
+            "https://www.kitze.io/api/sponsors",
+            client::response().json(json!([
+                { "id": "arr-1", "name": "Array Sponsor", "description": "In bare array", "url": "https://arr.example.com" }
+            ])),
+        );
+        let fetched = sponsors.fetch_remote_feed().await?;
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].id, "arr-1");
+    }
+
+    // 2. `{ "data": [...] }` shape with unrelated extra fields ignored.
+    {
+        let _ = cache::forget(&cache_key).await;
+        let _http = client::fake().with(
+            "https://www.kitze.io/api/sponsors",
+            client::response().json(json!({
+                "meta": { "version": 2, "nested": [1, 2, 3] },
+                "data": [
+                    { "id": "data-1", "name": "Data Sponsor", "description": "In data key", "url": "https://data.example.com" }
+                ]
+            })),
+        );
+        let fetched = sponsors.fetch_remote_feed().await?;
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].id, "data-1");
+    }
+
+    // 3. Large array of small entries beyond the 100-item cap stays within 512 KiB and skips extras.
+    {
+        let _ = cache::forget(&cache_key).await;
+        let mut entries = Vec::with_capacity(500);
+        for i in 0..100 {
+            entries.push(json!({
+                "id": format!("s-{i}"),
+                "name": format!("Sponsor {i}"),
+                "description": "Valid",
+                "url": format!("https://s{i}.example.com")
+            }));
+        }
+        for _ in 100..500 {
+            entries.push(json!(null));
+        }
+        let _http = client::fake().with(
+            "https://www.kitze.io/api/sponsors",
+            client::response().json(json!({ "sponsors": entries })),
+        );
+        let fetched = sponsors.fetch_remote_feed().await?;
+        assert_eq!(fetched.len(), 100);
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn spotlight_aggregate_handles_empty_finite_and_lifetime_queues(
+    app: Application,
+) -> laravel::Result<()> {
+    app.travel_to(Timestamp::from_second(BASE_TS).unwrap());
+    let sponsors = app.resolve::<SponsorService>().await;
+
+    // Empty queue.
+    let empty = sponsors.spotlight_availability().await?;
+    assert_eq!(empty.queued_count, 0);
+    assert!(!empty.lifetime_taken);
+    assert_eq!(empty.next_free_at, None);
+
+    // Finite queue of 5 bookings.
+    for i in 0..5 {
+        let b = sponsors
+            .create_pending_booking(CreateSponsorBooking::new(
+                SponsorPlacement::Spotlight,
+                SponsorDuration::Day,
+                format!("Queue {i}"),
+                "Finite queue item",
+                format!("https://q{i}.example.com"),
+            ))
+            .await?;
+        let activated = sponsors.activate_complimentary(&b.external_id).await?;
+        assert_eq!(activated.starts_at, Some(BASE_TS + i * DAY_SECS));
+        assert_eq!(activated.ends_at, Some(BASE_TS + (i + 1) * DAY_SECS));
+    }
+
+    let finite = sponsors.spotlight_availability().await?;
+    assert_eq!(finite.queued_count, 5);
+    assert!(!finite.lifetime_taken);
+    assert_eq!(finite.next_free_at, Some(BASE_TS + 5 * DAY_SECS));
+
+    // Lifetime booking terminates queue.
+    let life = sponsors
+        .create_pending_booking(CreateSponsorBooking::new(
+            SponsorPlacement::Spotlight,
+            SponsorDuration::Lifetime,
+            "Lifetime",
+            "Forever",
+            "https://forever.example.com",
+        ))
+        .await?;
+    let activated_life = sponsors.activate_complimentary(&life.external_id).await?;
+    assert_eq!(activated_life.starts_at, Some(BASE_TS + 5 * DAY_SECS));
+    assert_eq!(activated_life.ends_at, None);
+
+    let after_life = sponsors.spotlight_availability().await?;
+    assert_eq!(after_life.queued_count, 6);
+    assert!(after_life.lifetime_taken);
+    assert_eq!(after_life.next_free_at, None);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn activation_captures_fresh_timestamp_after_waiting_for_inventory_lock(
+    app: Application,
+) -> laravel::Result<()> {
+    app.travel_to(Timestamp::from_second(BASE_TS).unwrap());
+    let sponsors = app.resolve::<SponsorService>().await;
+
+    // Fill all grid slots for 1 day (ending at BASE_TS + DAY_SECS).
+    for i in 1..=sponsors.config().max_grid_slots {
+        let b = sponsors
+            .create_pending_booking(CreateSponsorBooking::new(
+                SponsorPlacement::Grid,
+                SponsorDuration::Day,
+                format!("Expiring Grid {i}"),
+                "Expires soon",
+                format!("https://exp-{i}.example.com"),
+            ))
+            .await?;
+        sponsors
+            .activate_paid(&b.external_id, &format!("ord_exp_{i}"), 5_000)
+            .await?;
+    }
+    assert!(sponsors.grid_availability().await?.is_full);
+
+    // Insert a pending grid booking waiting to activate.
+    let now = Timestamp::from_second(BASE_TS).unwrap();
+    db::query!(
+        "INSERT INTO sponsors (external_id, placement, duration, duration_days, status, name, tagline, url, weight, created_at, updated_at)
+         VALUES ('sp_wait_lock', 'grid', 'day', 1, 'pending', 'Waiter', 'Waits for lock', 'https://waiter.example.com', 1, {now}, {now})"
+    )
+    .insert()
+    .await?;
+
+    // Hold the inventory lock via an open transaction, start activate_paid(), advance clock past
+    // the 1-day expiration boundary BEFORE releasing the lock!
+    let mut holder_tx = db::begin().await?;
+    db::query!(
+        &mut holder_tx,
+        "UPDATE sponsor_inventory_locks SET version = version + 1 WHERE lock_key = 'grid'"
+    )
+    .update()
+    .await?;
+
+    let svc = sponsors.clone();
+    let waiter = async move { svc.activate_paid("sp_wait_lock", "ord_wait_lock", 5_000).await };
+    tokio::pin!(waiter);
+
+    // Poll waiter briefly so it enters transaction startup and blocks on the SQLite write lock.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), &mut waiter).await;
+
+    // Advance the clock past expiration while the lock is held, then commit the holder transaction.
+    let post_expiry_ts = BASE_TS + DAY_SECS + 10;
+    app.travel_to(Timestamp::from_second(post_expiry_ts).unwrap());
+    holder_tx.commit().await?;
+
+    let activated = waiter
+        .await
+        .expect("waiting activation must observe post-lock timestamp and succeed");
+    assert_eq!(activated.parsed_status(), Some(SponsorStatus::Active));
+    assert_eq!(
+        activated.starts_at,
+        Some(post_expiry_ts),
+        "start time must be captured after acquiring the inventory lock"
+    );
 
     Ok(())
 }
